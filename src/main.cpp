@@ -15,7 +15,12 @@ const int CAL_ELBOW    = 0;
 const int CAL_WRIST    = -10;
 
 const int GRIP_OPEN = 80;
-const int GRIP_CLOSE = 90;
+const int GRIP_CLOSE = 110;
+const int GRIPPER_SETTLE_MS = 700;
+
+const float SAFE_SHOULDER = 120.0f;
+const float SAFE_ELBOW    = 90.0f;
+const float SAFE_WRIST    = 120.0f;
 
 // --- SERVO PINS ---
 const int SERVO_BASE     = 3;
@@ -29,28 +34,16 @@ Servo baseServo, shoulderServo, elbowServo, wristServo, gripperServo;
 // Current joint angles
 float currentBase = 90, currentShoulder = 120, currentElbow = 90, currentWrist = 120;
 
-// --- VELOCITY PROFILE SETTINGS ---
-const float MAX_VELOCITY = 2.0;      // degrees per step (max speed)
-const float ACCELERATION = 0.15;     // degrees per step^2 (acceleration rate)
-const float DECELERATION = 0.15;     // degrees per step^2 (deceleration rate)
-
-// Trajectory waypoint structure
-struct Waypoint {
-  float base;
-  float shoulder;
-  float elbow;
-  float wrist;
-  int speed;  // 1=slow, 2=normal, 3=fast
-};
-
 // Function prototypes
 void moveArmJoints(float targetShoulder, float targetElbow, float targetWrist);
-void moveArmJointsWithProfile(float targetShoulder, float targetElbow, float targetWrist, int speedProfile);
+void moveArmJointsTrapezoid(float targetShoulder, float targetElbow, float targetWrist, float vmaxDeg, float amaxDeg);
+void rotateBaseTrapezoid(float targetBase, float vmaxDeg, float amaxDeg);
 void rotateBase(float targetBase);
-void rotateBaseWithProfile(float targetBase, int speedProfile);
-void executeTrajectory(Waypoint waypoints[], int numWaypoints);
-float trapezoidalProfile(float currentPos, float targetPos, float &velocity, int step, int totalSteps);
 void solveInverseKinematics(float r, float theta, float z, float &shoulder, float &elbow, float &wrist);
+void openGripper(int settleMs = GRIPPER_SETTLE_MS);
+void closeGripper(int settleMs = GRIPPER_SETTLE_MS);
+void liftArmToSafeTransport(float vmaxDeg = 45.0f, float amaxDeg = 120.0f);
+bool parseCylindricalInput(const String &input, float &r, float &theta, float &z);
 
 void setup() {
   Serial.begin(9600);
@@ -61,8 +54,7 @@ void setup() {
   gripperServo.attach(SERVO_GRIPPER);
 
   // Initialize Home
-  gripperServo.write(GRIP_OPEN); // Open gripper initially
-  delay(500);
+  openGripper();
   rotateBase(90);
   moveArmJoints(90, 90, 90);
   
@@ -111,98 +103,78 @@ void loop() {
       String pick_input = Serial.readStringUntil('\n');
       pick_input.trim();
       
-      int comma1 = pick_input.indexOf(',');
-      int comma2 = pick_input.indexOf(',', comma1 + 1);
-      
-      if (comma1 > 0 && comma2 > 0) {
-        float pickR = pick_input.substring(0, comma1).toFloat();
-        float pickTheta = pick_input.substring(comma1 + 1, comma2).toFloat();
-        float pickZ = pick_input.substring(comma2 + 1).toFloat();
-        
+      float pickR, pickTheta, pickZ;
+      if (parseCylindricalInput(pick_input, pickR, pickTheta, pickZ)) {
         Serial.print("\nPick Position: R="); Serial.print(pickR);
         Serial.print(", Theta="); Serial.print(pickTheta);
         Serial.print(", Z="); Serial.println(pickZ);
-        
-        // Calculate IK for pick position
-        float pickShoulder, pickElbow, pickWrist;
-        solveInverseKinematics(pickR, pickTheta, pickZ, pickShoulder, pickElbow, pickWrist);
-        
-        // Move to pick position with slow, precise motion
-        Serial.println("Moving base...");
-        rotateBaseWithProfile(pickTheta, 1); // Slow speed for precision
-        delay(300);
-        
-        Serial.println("Moving arm to pick position...");
-        moveArmJointsWithProfile(pickShoulder, pickElbow, pickWrist, 1); // Slow speed
-        delay(300);
-        
-        // Grab the box
-        Serial.println("Grabbing object...");
-        gripperServo.write(GRIP_CLOSE); // Close gripper
-        delay(1000);
-        
-        // Move back to initial position
-        Serial.println("\n--- Step 2: Lifting and returning to initial ---");
-        moveArmJointsWithProfile(120, 90, 120, 2); // Normal speed
-        delay(300);
-        rotateBaseWithProfile(90, 2); // Normal speed
-        delay(300);
-        
-        // Ask for release position
-        Serial.println("\n--- Step 3: Enter Release Position (Cylindrical Coordinates) ---");
+
+        Serial.println("\n--- Step 2: Enter Release Position (Cylindrical Coordinates) ---");
         Serial.println("Format: R,Theta,Z (e.g., 300,120,50)");
-        
-        // Wait for input
+
         while (Serial.available() == 0) {
           delay(10);
         }
-        
+
         String release_input = Serial.readStringUntil('\n');
         release_input.trim();
-        
-        comma1 = release_input.indexOf(',');
-        comma2 = release_input.indexOf(',', comma1 + 1);
-        
-        if (comma1 > 0 && comma2 > 0) {
-          float releaseR = release_input.substring(0, comma1).toFloat();
-          float releaseTheta = release_input.substring(comma1 + 1, comma2).toFloat();
-          float releaseZ = release_input.substring(comma2 + 1).toFloat();
-          
+
+        float releaseR, releaseTheta, releaseZ;
+        if (parseCylindricalInput(release_input, releaseR, releaseTheta, releaseZ)) {
           Serial.print("\nRelease Position: R="); Serial.print(releaseR);
           Serial.print(", Theta="); Serial.print(releaseTheta);
           Serial.print(", Z="); Serial.println(releaseZ);
-          
-          // Calculate IK for release position
+
+          float pickShoulder, pickElbow, pickWrist;
           float releaseShoulder, releaseElbow, releaseWrist;
+
+          solveInverseKinematics(pickR, pickTheta, pickZ, pickShoulder, pickElbow, pickWrist);
           solveInverseKinematics(releaseR, releaseTheta, releaseZ, releaseShoulder, releaseElbow, releaseWrist);
-          
-          // Move to release position with normal speed
-          Serial.println("Moving base to release position...");
-          rotateBaseWithProfile(releaseTheta, 2); // Normal speed
+
+          Serial.println("\n--- Step 3: Execute pick ---");
+          Serial.println("Moving base (trapezoid)...");
+          rotateBaseTrapezoid(pickTheta, 60.0, 180.0);
+          delay(500);
+
+          Serial.println("Moving arm to pick position (trapezoid)...");
+          moveArmJointsTrapezoid(pickShoulder, pickElbow, pickWrist, 50.0, 150.0);
+          delay(500);
+
+          Serial.println("Grabbing object...");
+          closeGripper();
+
+          Serial.println("Securing payload, lifting...");
+          liftArmToSafeTransport();
           delay(300);
-          
-          Serial.println("Moving arm to release position...");
-          moveArmJointsWithProfile(releaseShoulder, releaseElbow, releaseWrist, 1); // Slow for precision
-          delay(300);
-          
-          // Release the box
+
+          Serial.println("\n--- Step 4: Re-centering payload ---");
+          rotateBase(90);
+          delay(500);
+
+          Serial.println("\n--- Step 5: Move to release position ---");
+          Serial.println("Moving base to release position (trapezoid)...");
+          rotateBaseTrapezoid(releaseTheta, 60.0, 180.0);
+          delay(500);
+
+          Serial.println("Moving arm to release position (trapezoid)...");
+          moveArmJointsTrapezoid(releaseShoulder, releaseElbow, releaseWrist, 50.0, 150.0);
+          delay(500);
+
           Serial.println("Releasing object...");
-          gripperServo.write(GRIP_OPEN); // Open gripper
-          delay(1000);
-          
-          // Return to home with fast speed
-          Serial.println("\n--- Step 4: Returning to home ---");
-          moveArmJointsWithProfile(90, 90, 90, 3); // Fast speed
-          delay(300);
-          rotateBaseWithProfile(90, 3); // Fast speed
-          delay(300);
-          
+          openGripper();
+
+          Serial.println("\n--- Step 6: Returning to home ---");
+          moveArmJoints(90, 90, 90);
+          delay(500);
+          rotateBase(90);
+          delay(500);
+
           Serial.println("\n=== TASK 1 COMPLETE ===\n");
         } else {
-          Serial.println("Invalid format! Task aborted.");
+          Serial.println("Invalid release format! Task aborted.");
         }
       } else {
-        Serial.println("Invalid format! Task aborted.");
+        Serial.println("Invalid pick format! Task aborted.");
       }
       
     } else if (command == 'H') {
@@ -210,7 +182,7 @@ void loop() {
       Serial.println("\nReturning to home position...");
       rotateBase(90);
       moveArmJoints(90, 90, 90);
-      gripperServo.write(GRIP_OPEN); // Open gripper
+      openGripper();
       Serial.println("Home position reached!");
       
     } else {
@@ -222,29 +194,32 @@ void loop() {
   }
 }
 
-// Smooth movement for Base only (legacy - uses default profile)
-void rotateBase(float targetBase) {
-  rotateBaseWithProfile(targetBase, 2); // Use normal speed profile
+// Gripper helpers keep sequencing consistent
+void openGripper(int settleMs) {
+  gripperServo.write(GRIP_OPEN);
+  delay(settleMs);
 }
 
-// Base rotation with velocity profile
-void rotateBaseWithProfile(float targetBase, int speedProfile) {
-  float distance = abs(targetBase - currentBase);
-  if (distance < 0.5) return; // Skip tiny movements
+void closeGripper(int settleMs) {
+  gripperServo.write(GRIP_CLOSE);
+  delay(settleMs);
+}
+
+void liftArmToSafeTransport(float vmaxDeg, float amaxDeg) {
+  moveArmJointsTrapezoid(SAFE_SHOULDER, SAFE_ELBOW, SAFE_WRIST, vmaxDeg, amaxDeg);
+}
+
+// Smooth movement for Base only
+void rotateBase(float targetBase) {
+  int steps = 30; // Number of small steps
+  int stepDelay = 30; // Delay between steps in ms
   
-  int totalSteps = (int)(distance / 0.5) + 20; // Dynamic step calculation
-  int stepDelay = (speedProfile == 1) ? 60 : (speedProfile == 3) ? 30 : 45;
+  float increment = (targetBase - currentBase) / steps;
   
-  float velocity = 0.0;
-  float position = currentBase;
-  
-  for (int i = 0; i < totalSteps; i++) {
-    position = trapezoidalProfile(position, targetBase, velocity, i, totalSteps);
-    baseServo.write(constrain(position + CAL_BASE, 0, 180));
+  for (int i = 1; i <= steps; i++) {
+    float intermediateAngle = currentBase + (increment * i);
+    baseServo.write(constrain(intermediateAngle + CAL_BASE, 0, 180));
     delay(stepDelay);
-    
-    // Check if reached target
-    if (abs(position - targetBase) < 0.1) break;
   }
   
   // Ensure final position is exact
@@ -252,51 +227,30 @@ void rotateBaseWithProfile(float targetBase, int speedProfile) {
   currentBase = targetBase;
 }
 
-// Smooth movement for Shoulder, Elbow, and Wrist (legacy - uses default profile)
+// Smooth movement for Shoulder, Elbow, and Wrist (no Base)
 void moveArmJoints(float targetShoulder, float targetElbow, float targetWrist) {
-  moveArmJointsWithProfile(targetShoulder, targetElbow, targetWrist, 2); // Normal speed
-}
+  int steps = 30; // Number of small steps (Higher = Smoother/Slower)
+  int stepDelay = 30; // Delay between steps in ms
+  
+  float shoulderIncrement = (targetShoulder - currentShoulder) / steps;
+  float elbowIncrement = (targetElbow - currentElbow) / steps;
+  float wristIncrement = (targetWrist - currentWrist) / steps;
+  
+  for (int i = 1; i <= steps; i++) {
+    // Calculate intermediate positions
+    float intermediateShoulder = currentShoulder + (shoulderIncrement * i);
+    float intermediateElbow = currentElbow + (elbowIncrement * i);
+    float intermediateWrist = currentWrist + (wristIncrement * i);
 
-// Arm joints movement with velocity profile and coordinated motion
-void moveArmJointsWithProfile(float targetShoulder, float targetElbow, float targetWrist, int speedProfile) {
-  // Calculate distances for each joint
-  float shoulderDist = abs(targetShoulder - currentShoulder);
-  float elbowDist = abs(targetElbow - currentElbow);
-  float wristDist = abs(targetWrist - currentWrist);
-  
-  // Find maximum distance to coordinate motion
-  float maxDist = max(shoulderDist, max(elbowDist, wristDist));
-  if (maxDist < 0.5) return; // Skip tiny movements
-  
-  int totalSteps = (int)(maxDist / 0.5) + 20; // Dynamic step calculation
-  int stepDelay = (speedProfile == 1) ? 60 : (speedProfile == 3) ? 30 : 45;
-  
-  // Individual velocities for coordinated motion
-  float shoulderVel = 0.0, elbowVel = 0.0, wristVel = 0.0;
-  float shoulderPos = currentShoulder;
-  float elbowPos = currentElbow;
-  float wristPos = currentWrist;
-  
-  for (int i = 0; i < totalSteps; i++) {
-    // Update positions with trapezoidal velocity profile
-    shoulderPos = trapezoidalProfile(shoulderPos, targetShoulder, shoulderVel, i, totalSteps);
-    elbowPos = trapezoidalProfile(elbowPos, targetElbow, elbowVel, i, totalSteps);
-    wristPos = trapezoidalProfile(wristPos, targetWrist, wristVel, i, totalSteps);
-    
     // Write to servos simultaneously
-    shoulderServo.write(constrain(shoulderPos + CAL_SHOULDER, 0, 180));
-    elbowServo.write(constrain(elbowPos + CAL_ELBOW, 0, 180));
-    wristServo.write(constrain(wristPos + CAL_WRIST, 0, 180));
+    shoulderServo.write(constrain(intermediateShoulder + CAL_SHOULDER, 0, 180));
+    elbowServo.write(constrain(intermediateElbow + CAL_ELBOW, 0, 180));
+    wristServo.write(constrain(intermediateWrist + CAL_WRIST, 0, 180));
     
-    delay(stepDelay);
-    
-    // Check if all joints reached target
-    if (abs(shoulderPos - targetShoulder) < 0.1 && 
-        abs(elbowPos - targetElbow) < 0.1 && 
-        abs(wristPos - targetWrist) < 0.1) break;
+    delay(stepDelay); // Wait between steps
   }
   
-  // Ensure final positions are exact
+  // Ensure final position is exact
   shoulderServo.write(constrain(targetShoulder + CAL_SHOULDER, 0, 180));
   elbowServo.write(constrain(targetElbow + CAL_ELBOW, 0, 180));
   wristServo.write(constrain(targetWrist + CAL_WRIST, 0, 180));
@@ -307,131 +261,197 @@ void moveArmJointsWithProfile(float targetShoulder, float targetElbow, float tar
   currentWrist = targetWrist;
 }
 
-// Trapezoidal velocity profile calculation
-// Phase 1: Acceleration - velocity increases from 0 to MAX_VELOCITY
-// Phase 2: Constant velocity - maintains MAX_VELOCITY
-// Phase 3: Deceleration - velocity decreases from MAX_VELOCITY to 0
-float trapezoidalProfile(float currentPos, float targetPos, float &velocity, int step, int totalSteps) {
-  float totalDistance = targetPos - currentPos;
-  float remainingDist = abs(totalDistance);
-  
-  if (remainingDist < 0.1) {
-    velocity = 0;
-    return targetPos; // Already at target
+// Trapezoidal velocity profile helper: generates synchronized joint positions
+// vmaxDeg: max velocity in deg/s, amaxDeg: max acceleration in deg/s^2
+void moveArmJointsTrapezoid(float targetShoulder, float targetElbow, float targetWrist, float vmaxDeg, float amaxDeg) {
+  float dS = targetShoulder - currentShoulder;
+  float dE = targetElbow - currentElbow;
+  float dW = targetWrist - currentWrist;
+
+  float absS = fabs(dS), absE = fabs(dE), absW = fabs(dW);
+  float dMax = max(absS, max(absE, absW));
+  if (dMax < 1e-3) return;
+
+  // Trapezoid timing (synchronized on longest move)
+  float tAccel = vmaxDeg / amaxDeg; // time to accel to vmax
+  float dAccel = 0.5f * amaxDeg * tAccel * tAccel; // distance during accel
+  float dCruise = dMax - 2.0f * dAccel;
+  float tCruise = 0.0f;
+  if (dCruise < 0.0f) {
+    // Triangular profile: reduce peak velocity
+    tAccel = sqrt(dMax / amaxDeg);
+    tCruise = 0.0f;
+  } else {
+    tCruise = dCruise / vmaxDeg;
   }
-  
-  int direction = (totalDistance > 0) ? 1 : -1;
-  
-  // Define the three phases of trapezoidal profile
-  // Phase durations: 30% acceleration, 40% constant, 30% deceleration
-  int accelSteps = totalSteps * 0.3;
-  int constantSteps = totalSteps * 0.4;
-  int decelSteps = totalSteps - accelSteps - constantSteps;
-  
-  // PHASE 1: ACCELERATION (0 to accelSteps)
-  if (step < accelSteps) {
-    // Gradually increase velocity using quadratic ramp
-    float accelProgress = (float)step / (float)accelSteps;
-    velocity = (MAX_VELOCITY * accelProgress) * direction;
+  float totalTime = 2.0f * tAccel + tCruise;
+
+  // Discretize at 10ms tick for smoother motion
+  const float dt = 0.01f;
+  int steps = max(1, (int)ceil(totalTime / dt));
+
+  for (int i = 1; i <= steps; ++i) {
+    float t = i * dt;
+    if (t > totalTime) t = totalTime;
+
+    // Scalar progress for the longest axis (0..dMax) using trapezoid
+    float s;
+    if (t <= tAccel) {
+      s = 0.5f * amaxDeg * t * t; // accel
+    } else if (t <= (tAccel + tCruise)) {
+      float v = (dCruise < 0.0f) ? amaxDeg * tAccel : vmaxDeg;
+      s = dAccel + v * (t - tAccel); // cruise
+    } else {
+      // Deceleration phase
+      float tDec = t - (tAccel + tCruise);
+      float vPeak = (dCruise < 0.0f) ? amaxDeg * tAccel : vmaxDeg;
+      float dCruiseTotal = (dCruise < 0.0f) ? 0.0f : dCruise;
+      s = dAccel + dCruiseTotal + vPeak * tDec - 0.5f * amaxDeg * tDec * tDec;
+      if (s > dMax) s = dMax;
+    }
+
+    // Normalize progress 0..1
+    float u = s / dMax;
+
+    // Interpolate each joint proportionally to its own delta
+    float sh = currentShoulder + dS * u;
+    float el = currentElbow + dE * u;
+    float wr = currentWrist + dW * u;
+
+    shoulderServo.write(constrain(sh + CAL_SHOULDER, 0, 180));
+    elbowServo.write(constrain(el + CAL_ELBOW, 0, 180));
+    wristServo.write(constrain(wr + CAL_WRIST, 0, 180));
+
+    delay((int)(dt * 1000));
   }
-  // PHASE 2: CONSTANT VELOCITY (accelSteps to accelSteps+constantSteps)
-  else if (step < (accelSteps + constantSteps)) {
-    // Maintain maximum velocity
-    velocity = MAX_VELOCITY * direction;
-  }
-  // PHASE 3: DECELERATION (last decelSteps)
-  else {
-    // Gradually decrease velocity using quadratic ramp
-    int decelStep = step - (accelSteps + constantSteps);
-    float decelProgress = 1.0 - ((float)decelStep / (float)decelSteps);
-    velocity = (MAX_VELOCITY * decelProgress) * direction;
-    
-    // Ensure minimum velocity to prevent stalling
-    if (abs(velocity) < 0.15) velocity = 0.15 * direction;
-  }
-  
-  // Calculate next position based on current velocity
-  float nextPos = currentPos + velocity;
-  
-  // Prevent overshoot - clamp to target position
-  if ((direction > 0 && nextPos > targetPos) || (direction < 0 && nextPos < targetPos)) {
-    nextPos = targetPos;
-    velocity = 0;
-  }
-  
-  return nextPos;
+
+  // Final exact position
+  shoulderServo.write(constrain(targetShoulder + CAL_SHOULDER, 0, 180));
+  elbowServo.write(constrain(targetElbow + CAL_ELBOW, 0, 180));
+  wristServo.write(constrain(targetWrist + CAL_WRIST, 0, 180));
+
+  currentShoulder = targetShoulder;
+  currentElbow = targetElbow;
+  currentWrist = targetWrist;
 }
 
-// Execute a trajectory with multiple waypoints
-void executeTrajectory(Waypoint waypoints[], int numWaypoints) {
-  Serial.println("\n=== Executing Trajectory ===");
-  Serial.print("Waypoints: "); Serial.println(numWaypoints);
-  
-  for (int i = 0; i < numWaypoints; i++) {
-    Serial.print("\nWaypoint "); Serial.print(i + 1); Serial.print("/"); Serial.println(numWaypoints);
-    
-    // Move base
-    if (abs(waypoints[i].base - currentBase) > 1.0) {
-      Serial.println("  Rotating base...");
-      rotateBaseWithProfile(waypoints[i].base, waypoints[i].speed);
-    }
-    
-    // Move arm joints
-    Serial.println("  Moving arm...");
-    moveArmJointsWithProfile(waypoints[i].shoulder, waypoints[i].elbow, waypoints[i].wrist, waypoints[i].speed);
-    
-    delay(200); // Brief pause at each waypoint
+void rotateBaseTrapezoid(float targetBase, float vmaxDeg, float amaxDeg) {
+  float dB = targetBase - currentBase;
+  float absB = fabs(dB);
+  if (absB < 1e-3) return;
+
+  float tAccel = vmaxDeg / amaxDeg;
+  float dAccel = 0.5f * amaxDeg * tAccel * tAccel;
+  float dCruise = absB - 2.0f * dAccel;
+  float tCruise = 0.0f;
+  if (dCruise < 0.0f) {
+    tAccel = sqrt(absB / amaxDeg);
+    tCruise = 0.0f;
+  } else {
+    tCruise = dCruise / vmaxDeg;
   }
-  
-  Serial.println("\n=== Trajectory Complete ===");
+  float totalTime = 2.0f * tAccel + tCruise;
+
+  const float dt = 0.01f;
+  int steps = max(1, (int)ceil(totalTime / dt));
+  float sign = (dB >= 0) ? 1.0f : -1.0f;
+
+  for (int i = 1; i <= steps; ++i) {
+    float t = i * dt;
+    if (t > totalTime) t = totalTime;
+    float s;
+    if (t <= tAccel) {
+      s = 0.5f * amaxDeg * t * t;
+    } else if (t <= (tAccel + tCruise)) {
+      float v = (dCruise < 0.0f) ? amaxDeg * tAccel : vmaxDeg;
+      s = dAccel + v * (t - tAccel);
+    } else {
+      // Deceleration phase
+      float tDec = t - (tAccel + tCruise);
+      float vPeak = (dCruise < 0.0f) ? amaxDeg * tAccel : vmaxDeg;
+      float dCruiseTotal = (dCruise < 0.0f) ? 0.0f : dCruise;
+      s = dAccel + dCruiseTotal + vPeak * tDec - 0.5f * amaxDeg * tDec * tDec;
+      if (s > absB) s = absB;
+    }
+    float angle = currentBase + sign * s;
+    baseServo.write(constrain(angle + CAL_BASE, 0, 180));
+    delay((int)(dt * 1000));
+  }
+
+  baseServo.write(constrain(targetBase + CAL_BASE, 0, 180));
+  currentBase = targetBase;
+}
+
+bool parseCylindricalInput(const String &input, float &r, float &theta, float &z) {
+  int comma1 = input.indexOf(',');
+  int comma2 = input.indexOf(',', comma1 + 1);
+  if (comma1 <= 0 || comma2 <= comma1 + 1) {
+    return false;
+  }
+
+  r = input.substring(0, comma1).toFloat();
+  theta = input.substring(comma1 + 1, comma2).toFloat();
+  z = input.substring(comma2 + 1).toFloat();
+  return true;
 }
 
 // Inverse Kinematics: Calculate joint angles from cylindrical coordinates
 // Input: r (radial distance), theta (base angle in degrees), z (height)
 // Output: shoulder (shoulder angle), elbow (elbow angle), wrist (wrist angle)
 void solveInverseKinematics(float r, float theta, float z, float &shoulder, float &elbow, float &wrist) {
-  float horizontalReach = r - WRIST_LENGTH; // Adjust for gripper length
-  float verticalDiff = BASE_HEIGHT - z; // Adjust for base height
-  float elbowLink = ELBOW_LENGTH; // Elbow link length
-  float shoulderLink = SHOULDER_LENGTH; // Shoulder link length
-  
-  // Calculate intermediate value K using the formula: K = (a² + b² + d² - c²) / 2
-  float K = (horizontalReach*horizontalReach + elbowLink*elbowLink + verticalDiff*verticalDiff - shoulderLink*shoulderLink) / 2.0;
-  
-  // Calculate angle Y = arcsin(K / b*√(a² + d²)) - arctan(d/a)
-  float sqrtTerm = sqrt(horizontalReach*horizontalReach + verticalDiff*verticalDiff);
-  float arcsinComponent = asin(K / (elbowLink * sqrtTerm));
-  float arctanComponent = atan2(verticalDiff, horizontalReach);
-  
-  float angleY = arcsinComponent - arctanComponent; // Y in radians
-  
-  // Calculate angle X = atan2(b*cos(Y) - d, a - b*sin(Y))
-  // This gives us shoulder angle
-  float angleX = atan2(elbowLink * cos(angleY) - verticalDiff, horizontalReach - elbowLink * sin(angleY));
-  shoulder = angleX * (180.0 / PI); // Convert to degrees
-  
-  // Calculate elbow angle (angleY converted to degrees)
-  angleY = angleY * (180.0 / PI);
-  elbow = 90 + shoulder - angleY;
-  
-  // Calculate wrist angle to keep gripper horizontal
-  wrist = angleY;
-  
+  // Compute wrist center by subtracting the end-effector length along radial axis
+  float px = r - WRIST_LENGTH;          // horizontal distance to wrist center
+  float pz = z - BASE_HEIGHT;           // vertical distance from shoulder pivot
+
+  // Link lengths
+  const float L2 = SHOULDER_LENGTH;     // shoulder link
+  const float L3 = ELBOW_LENGTH;        // elbow link
+
+  // Distance from shoulder to wrist center
+  float d = sqrt(px * px + pz * pz);
+
+  // Reachability check and clamping
+  float minReach = fabs(L2 - L3);
+  float maxReach = L2 + L3;
+  bool reachable = (d >= minReach && d <= maxReach);
+  if (!reachable) {
+    // Clamp d to the feasible range to avoid NaNs from acos
+    d = constrain(d, minReach + 1e-3f, maxReach - 1e-3f);
+  }
+
+  // Law of cosines for elbow angle (elbow flexion)
+  float cosElbow = (d*d - L2*L2 - L3*L3) / (2.0f * L2 * L3);
+  cosElbow = constrain(cosElbow, -1.0f, 1.0f);
+  float elbowRad = acos(cosElbow);
+
+  // Shoulder angle using geometry: shoulder = atan2(pz, px) - acos((L2^2 + d^2 - L3^2)/(2 L2 d))
+  float cosShoulderOffset = (L2*L2 + d*d - L3*L3) / (2.0f * L2 * d);
+  cosShoulderOffset = constrain(cosShoulderOffset, -1.0f, 1.0f);
+  float shoulderRad = atan2(pz, px) - acos(cosShoulderOffset);
+
+  // Wrist angle to keep end-effector horizontal (0 orientation)
+  float wristRad = -(shoulderRad + elbowRad);
+
+  // Convert to degrees for servo targets
+  shoulder = shoulderRad * (180.0f / PI);
+  elbow    = elbowRad    * (180.0f / PI);
+  wrist    = wristRad    * (180.0f / PI);
+
   // Debug output
   Serial.println("--- IK Calculation Details ---");
   Serial.print("Input: r="); Serial.print(r);
   Serial.print(" theta="); Serial.print(theta);
   Serial.print(" z="); Serial.println(z);
   Serial.println();
-  Serial.print("Intermediate values:");
-  Serial.print("  horizontalReach="); Serial.print(horizontalReach);
-  Serial.print("  verticalDiff="); Serial.print(verticalDiff);
-  Serial.print("  K="); Serial.println(K);
+  Serial.print("Wrist center:");
+  Serial.print("  px="); Serial.print(px);
+  Serial.print("  pz="); Serial.print(pz);
+  Serial.print("  d="); Serial.println(d);
+  Serial.print("Reachable: "); Serial.println(reachable ? "yes" : "no (clamped)");
   Serial.println();
   Serial.println("Output angles:");
-  Serial.print("  angleY = "); Serial.print(angleY); Serial.println("°");
-  Serial.print("  shoulder = "); Serial.print(shoulder); Serial.println("° (Shoulder)");
-  Serial.print("  elbow    = "); Serial.print(elbow); Serial.println("° (Elbow)");
-  Serial.print("  wrist    = "); Serial.print(wrist); Serial.println("° (Wrist)");
+  Serial.print("  shoulder = "); Serial.print(shoulder); Serial.println("°");
+  Serial.print("  elbow    = "); Serial.print(elbow); Serial.println("°");
+  Serial.print("  wrist    = "); Serial.print(wrist); Serial.println("°");
   Serial.println("------------------------------");
 }
